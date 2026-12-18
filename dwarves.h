@@ -54,6 +54,7 @@ enum load_steal_kind {
 #endif
 
 struct btf_new_opts;
+struct btf_loc_param_opts;
 
 /*
  * Weak declarations of libbpf APIs that are version-dependent
@@ -66,6 +67,8 @@ __weak extern int btf__add_type_attr(struct btf *btf, const char *value, int ref
 __weak extern int btf__distill_base(const struct btf *src_btf, struct btf **new_base_btf, struct btf **new_split_btf);
 __weak extern struct btf *btf__new_empty_opts(struct btf_new_opts *opts);
 __weak extern int btf__add_loc_param(struct btf *btf, __u32 size, __u32 flags);
+__weak extern int btf__add_loc_param_opts(struct btf *btf, __u32 size, __u32 flags,
+					  const struct btf_loc_param_opts *opts);
 __weak extern int btf__add_loc_param_value(struct btf *btf, __u32 value);
 __weak extern int btf__add_loc_proto(struct btf *btf);
 __weak extern int btf__add_loc_proto_param(struct btf *btf, __u32 id);

@@ -87,6 +87,8 @@ struct btf_encoder_func_annot {
 struct loc_param {
 	uint32_t flags;
 	uint32_t values[2];
+	/* Section the address value is relative to, 0 for the image base. */
+	uint32_t section_idx;
 	uint8_t nvalues;
 	uint8_t size;
 };
@@ -220,6 +222,10 @@ struct btf_encoder {
 };
 
 static int btf_encoder__add_locsec(struct btf_encoder *encoder);
+static bool btf_encoder__addr_to_section(struct btf_encoder *encoder,
+					 Dwarf_Addr addr, uint64_t flags,
+					 uint32_t *section_idx,
+					 uint32_t *section_offset);
 
 /* Half open interval representing range of addresses containing kfuncs */
 struct btf_kfunc_set_range {
@@ -3193,18 +3199,34 @@ static int btf_encoder__add_loc_param(struct btf_encoder *encoder,
 		lp->size = size;
 		lp->flags = BTF_LOC_PARAM_CONST;
 		if (param->loc_addr) {
+			uint32_t section_idx, section_offset;
+
 			/*
 			 * The address is encoded as an offset from the image
 			 * base. A relocatable object has no image base, its
-			 * sections are loaded separately, so there is no
-			 * offset that would describe the address.
+			 * sections are loaded separately, so the address is
+			 * encoded as an offset in its section and the section
+			 * name is stored in the LOC_PARAM name, which needs
+			 * libbpf with btf__add_loc_param_opts.
 			 */
-			if (encoder->is_rel || value < base) {
-				memset(lp, 0, sizeof(*lp));
-				return 0;
+			if (encoder->is_rel) {
+				if (!btf__add_loc_param_opts ||
+				    !btf_encoder__addr_to_section(encoder, value, SHF_ALLOC,
+								  &section_idx,
+								  &section_offset)) {
+					memset(lp, 0, sizeof(*lp));
+					return 0;
+				}
+				lp->section_idx = section_idx;
+				value = section_offset;
+			} else {
+				if (value < base) {
+					memset(lp, 0, sizeof(*lp));
+					return 0;
+				}
+				value -= base;
 			}
 			lp->flags |= BTF_LOC_PARAM_ADDR;
-			value -= base;
 		}
 		if (param->loc_signed)
 			lp->flags |= BTF_LOC_PARAM_SIGNED;
@@ -3363,6 +3385,15 @@ static int btf_encoder__loc_state_cmp(const void *a, const void *b)
 	return 0;
 }
 
+/* Needed for older libbpf to support weak declaration of btf__add_loc_param_opts() */
+#ifndef btf_loc_param_opts__last_field
+struct btf_loc_param_opts {
+	size_t sz;
+	const char *name;
+	size_t:0;
+};
+#endif
+
 static int btf_encoder__add_locsec(struct btf_encoder *encoder)
 {
 	struct btf_encoder_func_state *states = encoder->loc_states.array;
@@ -3398,7 +3429,17 @@ static int btf_encoder__add_locsec(struct btf_encoder *encoder)
 			/* A zero id in LOC_PROTO represents unavailable location data. */
 			if (!p->size)
 				continue;
-			param_ids[j] = btf__add_loc_param(encoder->btf, p->size, p->flags);
+			/* The address is relative to the section stored in the name. */
+			if (p->section_idx) {
+				LIBBPF_OPTS(btf_loc_param_opts, opts,
+					.name = encoder->secinfo[p->section_idx].name,
+				);
+
+				param_ids[j] = btf__add_loc_param_opts(encoder->btf, p->size,
+								       p->flags, &opts);
+			} else {
+				param_ids[j] = btf__add_loc_param(encoder->btf, p->size, p->flags);
+			}
 			if (param_ids[j] < 0) {
 				err = param_ids[j];
 				free(param_ids);
