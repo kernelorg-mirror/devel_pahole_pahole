@@ -56,9 +56,29 @@ __attribute__((noinline)) int wrapper_twice(int value, int bias)
 	return combine(value, bias) + combine(bias, value);
 }
 
+struct obj { int a; int b; };
+struct obj global_obj = { 1, 2 };
+int global_bss[16];
+
+__attribute__((noinline)) int consume(struct obj *obj, int *arr)
+{
+	__asm__ volatile("");
+	return obj->a + arr[3];
+}
+
+static inline __attribute__((always_inline)) int use_ptr(struct obj *obj, int *arr)
+{
+	return consume(obj, arr) + 1;
+}
+
+__attribute__((noinline)) int wrapper_ptr(int value)
+{
+	return use_ptr(&global_obj, global_bss) + value;
+}
+
 int main(void)
 {
-	return wrapper_once(1, 3) + wrapper_twice(2, 4);
+	return wrapper_once(1, 3) + wrapper_twice(2, 4) + wrapper_ptr(5);
 }
 EOF
 
@@ -129,6 +149,14 @@ fi
 # With the ELF a raw register number means it was not resolved.
 elf_reg_re='scale\(int value \[reg[0-9]+\]'
 
+# The inline site of a relocatable object is not resolved to its containing
+# function, it stays relative to its section.
+if [ "$mode" = rel ]; then
+	site_re='\[\.text \+0(x[0-9a-f]+)?\] '
+else
+	site_re='\[wrapper_once\+0x[0-9a-f]+, '
+fi
+
 # Without the ELF a parameter location is whatever DWARF says: a
 # register number on x86_64, a frame-pointer offset where the ABI
 # passes it on the stack, as i386 does here.
@@ -138,10 +166,29 @@ if ! inline_sites=$(pfunct --inline_sites "$btf" 2>/dev/null) ||
 	test_fail
 fi
 
+# The address argument of an inline site in a relocatable object (like kernel
+# module) can't be relative to the object base, the sections are loaded
+# separately. It must be encoded as an offset in its section, with the
+# section stored in the LOC_PARAM name.
+if [ "$mode" = rel ]; then
+	if ! grep -Fq 'use_ptr(' <<<"$inline_sites"; then
+		error_log "use_ptr() inline site is missing for relocatable object"
+		test_fail
+	fi
+	# The compiler might not describe the arguments with an address.
+	if ! grep -Eq 'use_ptr\(.*\[addr ' <<<"$inline_sites"; then
+		info_log "skip: no address argument for use_ptr() inline site"
+	elif ! grep -Eq 'struct obj \* obj \[addr \.data[^]+]*\+0\]' <<<"$inline_sites" ||
+	     ! grep -Eq 'int \* arr \[addr \.bss[^]+]*\+0(x[0-9a-f]+)?\]' <<<"$inline_sites"; then
+		error_log "address arguments are not relative to their sections: $inline_sites"
+		test_fail
+	fi
+fi
+
 if ! inline_sites=$(pfunct --inline_sites --elf "$obj" "$btf" 2>/dev/null) ||
 	   ! grep -Eq "$elf_re" <<<"$inline_sites" ||
 	   grep -Eq "$elf_reg_re" <<<"$inline_sites" ||
-	   ! grep -Eq '\[wrapper_once\+0x[0-9a-f]+, ' <<<"$inline_sites"; then
+	   ! grep -Eq "$site_re" <<<"$inline_sites"; then
 	error_log "pfunct did not resolve inline-site registers and containing functions through ELF"
 	test_fail
 fi
@@ -167,7 +214,7 @@ fi
 if ! inline_sites=$(pfunct --inline_sites "$obj" 2>/dev/null) ||
 	   ! grep -Eq "$elf_re" <<<"$inline_sites" ||
 	   grep -Eq "$elf_reg_re" <<<"$inline_sites" ||
-	   ! grep -Eq '\[wrapper_once\+0x[0-9a-f]+, ' <<<"$inline_sites"; then
+	   ! grep -Eq "$site_re" <<<"$inline_sites"; then
 	error_log "pfunct did not resolve inline-site registers and containing functions from embedded ELF BTF"
 	test_fail
 fi
@@ -175,4 +222,5 @@ fi
 
 run_inline_btf_test nonpie -fno-PIE -no-pie
 run_inline_btf_test pie -fPIE -pie
+run_inline_btf_test rel -c
 test_pass
